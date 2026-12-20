@@ -374,7 +374,7 @@ jobs:
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -module-name Metal30 -target arm64-apple-ios17.0 -sdk "$sdk" App.swift -framework UIKit -framework Foundation -framework MetalKit -framework Metal -framework CoreGraphics -framework QuartzCore -o "$app/Metal30"
           chmod 755 "$app/Metal30"
           /usr/bin/plutil -lint "$app/Info.plist"
-          xcrun lipo -verify_arch arm64 "$app/Metal30"
+          xcrun lipo "$app/Metal30" -verify_arch arm64
           xcrun vtool -show-build "$app/Metal30" | grep -Eiq 'platform[[:space:]]+IOS([[:space:]]|$)'
       - name: Check the runtime shader if the Metal toolchain is installed
         shell: bash
