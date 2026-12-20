@@ -1,0 +1,560 @@
+# Original standalone iPhone GPU test. No certificates and no signing step.
+name: Metal30 iPhone
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/Metal30.yml
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Compile Swift for iPhone arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Payload/Metal30.app
+          app="$PWD/Payload/Metal30.app"
+          cat > App.swift <<'SWIFT_SOURCE'
+          import Foundation
+          import UIKit
+          import Metal
+          @preconcurrency import MetalKit
+          import QuartzCore
+          import Darwin
+          import CoreGraphics
+
+          @main final class App: UIResponder, UIApplicationDelegate {
+              func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                               options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+                  let cfg = UISceneConfiguration(name: "Metal30", sessionRole: session.role)
+                  cfg.delegateClass = SceneDelegate.self
+                  return cfg
+              }
+          }
+
+          final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+              var window: UIWindow?
+              func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+                  guard let ws = scene as? UIWindowScene else { return }
+                  let w = UIWindow(windowScene: ws)
+                  w.rootViewController = TestController()
+                  window = w
+                  w.makeKeyAndVisible()
+              }
+          }
+
+          struct FrameMetric: Codable {
+              let frame: Int
+              let gpuMilliseconds: Double?
+              let elapsedMilliseconds: Double
+              let residentMemoryMiB: Double?
+              let status: String
+              let image: String?
+              let error: String?
+          }
+          struct TestReport: Codable {
+              let gpu: String
+              let system: String
+              let resolution: String
+              let targetFPS: Int
+              let requestedFrames: Int
+              let completedFrames: Int
+              let savedImages: Int
+              let averageCompletedFPS: Double?
+              let averageGPUTimeMs: Double?
+              let peakSampledResidentMiB: Double?
+              let runError: String?
+              let frames: [FrameMetric]
+          }
+
+          func residentMiB() -> Double? {
+              var info = mach_task_basic_info_data_t()
+              let capacity = MemoryLayout<mach_task_basic_info_data_t>.size / MemoryLayout<integer_t>.size
+              var count = mach_msg_type_number_t(capacity)
+              let result = withUnsafeMutablePointer(to: &info) { ptr in
+                  ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                      task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+                  }
+              }
+              return result == KERN_SUCCESS ? Double(info.resident_size) / 1_048_576 : nil
+          }
+
+          // Access restricted to the serial image queue.
+          private final class CaptureLog: @unchecked Sendable {
+              var metrics: [FrameMetric] = []
+              var closed = false
+          }
+
+          final class TestController: UIViewController, MTKViewDelegate {
+              private let width = 1280, height = 720, total = 30
+              private let label = UILabel(), share = UIButton(type: .system), restart = UIButton(type: .system)
+              private var metalView: MTKView!, queue: MTLCommandQueue!, pipeline: MTLRenderPipelineState!, depth: MTLDepthStencilState!
+              private let writer = DispatchQueue(label: "metal30.capture")
+              // Only the writer queue accesses metrics. Only the main queue accesses rendering state.
+              private var captureLog = CaptureLog()
+              private var output: URL!
+              private var count = 0, inFlight = false
+              private var start = 0.0
+              private var gpuName = "Unknown"
+              private var watchdog: Timer?
+              private var activeRun = UUID()
+              private var finalized = false
+              private var lastError: String?
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .black
+                  label.textColor = .white; label.numberOfLines = 4; label.textAlignment = .center
+                  label.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+                  label.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+                  label.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+                  let actions = UIStackView(arrangedSubviews: [restart, share])
+                  actions.axis = .horizontal; actions.spacing = 10; actions.distribution = .fillEqually
+                  let controls = UIStackView(arrangedSubviews: [label, actions])
+                  controls.axis = .vertical; controls.spacing = 6; controls.translatesAutoresizingMaskIntoConstraints = false
+                  restart.setTitle("إعادة الاختبار", for: .normal); restart.addTarget(self, action: #selector(begin), for: .touchUpInside)
+                  share.setTitle("تصدير نتائج الاختبار", for: .normal); share.addTarget(self, action: #selector(exportRun), for: .touchUpInside)
+                  restart.isEnabled = false; share.isEnabled = false
+                  [restart,share].forEach {
+                      $0.backgroundColor = UIColor(red: 0.055, green: 0.14, blue: 0.19, alpha: 1)
+                      $0.tintColor = .systemMint; $0.layer.cornerRadius = 12
+                      $0.heightAnchor.constraint(equalToConstant: 42).isActive = true
+                  }
+                  view.addSubview(controls)
+                  NSLayoutConstraint.activate([controls.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12), controls.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12), controls.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8)])
+                  guard let device = MTLCreateSystemDefaultDevice(), let q = device.makeCommandQueue() else { label.text = "Metal unavailable"; return }
+                  queue = q; gpuName = device.name
+                  let m = MTKView(frame: view.bounds, device: device)
+                  m.autoresizingMask = [.flexibleWidth, .flexibleHeight]; m.isPaused = true
+                  m.preferredFramesPerSecond = 30; m.autoResizeDrawable = false
+                  m.drawableSize = CGSize(width: CGFloat(width), height: CGFloat(height))
+                  m.colorPixelFormat = .bgra8Unorm; m.depthStencilPixelFormat = .depth32Float
+                  m.framebufferOnly = false; m.clearColor = MTLClearColor(red: 0.025, green: 0.035, blue: 0.06, alpha: 1)
+                  m.clearDepth = 1
+                  do {
+                      let lib = try device.makeLibrary(source: Self.shader, options: nil)
+                      let d = MTLRenderPipelineDescriptor()
+                      d.vertexFunction = lib.makeFunction(name: "vs"); d.fragmentFunction = lib.makeFunction(name: "fs")
+                      d.colorAttachments[0].pixelFormat = m.colorPixelFormat; d.depthAttachmentPixelFormat = m.depthStencilPixelFormat
+                      pipeline = try device.makeRenderPipelineState(descriptor: d)
+                      let dd = MTLDepthStencilDescriptor(); dd.depthCompareFunction = .less; dd.isDepthWriteEnabled = true
+                      guard let ds = device.makeDepthStencilState(descriptor: dd) else { label.text = "Depth state unavailable"; return }
+                      depth = ds
+                  } catch { label.text = "Shader/pipeline error: \(error.localizedDescription)"; return }
+                  view.insertSubview(m, at: 0); metalView = m; m.delegate = self
+                  m.translatesAutoresizingMaskIntoConstraints = false
+                  let safe = view.safeAreaLayoutGuide
+                  let maxWidth = m.widthAnchor.constraint(equalTo: safe.widthAnchor)
+                  maxWidth.priority = .defaultHigh
+                  NSLayoutConstraint.activate([
+                      m.widthAnchor.constraint(equalTo: m.heightAnchor, multiplier: 16.0/9.0),
+                      m.widthAnchor.constraint(lessThanOrEqualTo: safe.widthAnchor), maxWidth,
+                      m.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+                      m.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -4),
+                      m.topAnchor.constraint(greaterThanOrEqualTo: controls.bottomAnchor, constant: 4)
+                  ])
+                  label.text = "Metal30 v2 | \(gpuName)\nاختبار مجسم ثلاثي الأبعاد"
+                  restart.isEnabled = true
+              }
+              override func viewDidAppear(_ animated: Bool) {
+                  super.viewDidAppear(animated)
+                  if count == 0 && output == nil && metalView != nil { begin() }
+              }
+              @objc private func begin() {
+                  guard !inFlight, let m = metalView, output == nil || finalized else { return }
+                  let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  let id = UUID()
+                  let dir = docs.appendingPathComponent("Metal30-\(id.uuidString.prefix(8))", isDirectory: true)
+                  do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil) }
+                  catch { label.text = "Output folder error: \(error.localizedDescription)"; return }
+                  output = dir; activeRun = id; count = 0; start = 0; finalized = false; lastError = nil
+                  captureLog = CaptureLog()
+                  restart.isEnabled = false; share.isEnabled = false
+                  label.text = "Metal30  •  1280 × 720  •  0/30"
+                  m.isPaused = false
+                  watchdog?.invalidate()
+                  watchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+                      guard let self = self, self.activeRun == id, !self.finalized else { return }
+                      self.metalView.isPaused = true
+                      self.lastError = "Timed out before all 30 frames completed"
+                      self.label.text = self.lastError
+                      self.finish()
+                  }
+              }
+              func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+              func draw(in view: MTKView) {
+                  let writer = self.writer, log = self.captureLog, width = self.width, height = self.height
+                  guard !finalized, !inFlight, !view.isPaused, count < total, let dir = output, let pass = view.currentRenderPassDescriptor,
+                        let drawable = view.currentDrawable, let cmd = queue.makeCommandBuffer() else { return }
+                  guard drawable.texture.width == width, drawable.texture.height == height else {
+                      lastError = "Unexpected drawable size: \(drawable.texture.width)x\(drawable.texture.height)"; finish(); return
+                  }
+                  let rowBytes = width * 4 // 5120, aligned to 256 bytes
+                  guard let buffer = view.device?.makeBuffer(length: rowBytes * height, options: .storageModeShared) else { lastError = "Capture buffer allocation failed"; finish(); return }
+                  pass.colorAttachments[0].storeAction = .store
+                  guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { lastError = "Render encoder failed"; finish(); return }
+                  if count == 0 { start = CACurrentMediaTime() }
+                  count += 1; let n = count, began = start; var angle = Float(n) * 0.11
+                  enc.setRenderPipelineState(pipeline); enc.setDepthStencilState(depth)
+                  enc.setVertexBytes(&angle, length: MemoryLayout<Float>.size, index: 0)
+                  enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36); enc.endEncoding()
+                  guard let blit = cmd.makeBlitCommandEncoder() else { lastError = "Blit encoder failed"; finish(); return }
+                  blit.copy(from: drawable.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer, destinationOffset: 0, destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+                  blit.endEncoding(); cmd.present(drawable)
+                  inFlight = true; let run = activeRun
+                  cmd.addCompletedHandler { [weak self] b in
+                      guard let self = self else { return }
+                      let elapsed = (CACurrentMediaTime() - began) * 1000
+                      let gpu: Double? = b.gpuEndTime > b.gpuStartTime && b.gpuStartTime > 0 ? (b.gpuEndTime - b.gpuStartTime) * 1000 : nil
+                      let memory = residentMiB(), ok = b.status == .completed
+                      let failure: String? = ok ? nil : (b.error?.localizedDescription ?? "GPU command did not complete")
+                      writer.async {
+                        guard !log.closed else { return }
+                        autoreleasepool {
+                          var filename: String?; var captureError = failure
+                          if ok {
+                              let name = String(format: "frame_%03d.png", n)
+                              do {
+                                  let data = Data(bytes: buffer.contents(), count: rowBytes * height)
+                                  guard let provider = CGDataProvider(data: data as CFData), let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue).union(.byteOrder32Little), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent), let png = UIImage(cgImage: image).pngData() else { throw NSError(domain: "Metal30", code: 1, userInfo: [NSLocalizedDescriptionKey: "PNG encoding failed"]) }
+                                  try png.write(to: dir.appendingPathComponent(name), options: .atomic); filename = name
+                              } catch { captureError = error.localizedDescription }
+                          }
+                          log.metrics.append(FrameMetric(frame: n, gpuMilliseconds: gpu, elapsedMilliseconds: elapsed, residentMemoryMiB: memory, status: ok ? "completed" : "failed", image: filename, error: captureError))
+                        }
+                      }
+                      DispatchQueue.main.async {
+                          guard self.activeRun == run, !self.finalized else { return }
+                          self.inFlight = false
+                          self.label.text = "Frame \(n)/\(self.total) | GPU \(gpu.map { String(format: "%.2f ms", $0) } ?? "N/A")\nRAM \(memory.map { String(format: "%.1f MiB", $0) } ?? "N/A")"
+                          if !ok { self.lastError = failure }
+                          if n == self.total || self.lastError != nil { self.finish() }
+                      }
+                  }
+                  cmd.commit()
+                  if n == total { view.isPaused = true }
+              }
+              private func finish() {
+                  guard !finalized, let dir = output else { return }
+                  finalized = true; inFlight = false; metalView.isPaused = true; watchdog?.invalidate(); watchdog = nil
+                  label.text = "حفظ الصور وتقرير الأداء…"
+                  let device = gpuName, system = UIDevice.current.systemVersion, failure = lastError
+                  let log = captureLog, total = self.total
+                  writer.async {
+                      log.closed = true
+                      let good = log.metrics.filter { $0.status == "completed" }
+                      let gpu = good.compactMap(\.gpuMilliseconds)
+                      let saved = good.filter { $0.image != nil }.count
+                      let span = (good.last?.elapsedMilliseconds ?? 0) - (good.first?.elapsedMilliseconds ?? 0)
+                      let fps: Double? = good.count > 1 && span > 0 ? Double(good.count - 1) * 1000.0 / span : nil
+                      let report = TestReport(gpu: device, system: system, resolution: "1280x720", targetFPS: 30, requestedFrames: total, completedFrames: good.count, savedImages: saved, averageCompletedFPS: fps, averageGPUTimeMs: gpu.isEmpty ? nil : gpu.reduce(0,+) / Double(gpu.count), peakSampledResidentMiB: log.metrics.compactMap(\.residentMemoryMiB).max(), runError: failure, frames: log.metrics)
+                      var reportError: String?
+                      do { let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; try encoder.encode(report).write(to: dir.appendingPathComponent("report.json"), options: .atomic)
+                          if let failure = failure { try Data(failure.utf8).write(to: dir.appendingPathComponent("run_error.txt")) }
+                      } catch { reportError = error.localizedDescription }
+                      let canShare = saved > 0 || reportError == nil
+                      let savedStatus = reportError ?? failure ?? (saved == total ? "التقرير جاهز" : "نتيجة جزئية • راجع التقرير")
+                      DispatchQueue.main.async {
+                          self.label.text = "GPU \(good.count)/\(self.total) | PNG \(saved)/\(self.total)\nFPS  •  capture \(fps.map { String(format: "%.1f", $0) } ?? "N/A")\n\(savedStatus)"
+                          self.restart.isEnabled = true; self.share.isEnabled = canShare
+                      }
+                  }
+              }
+              @objc private func exportRun() {
+                  guard let dir = output, let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil), !files.isEmpty else { return }
+                  let sheet = UIActivityViewController(activityItems: files.sorted { $0.lastPathComponent < $1.lastPathComponent }, applicationActivities: nil)
+                  sheet.popoverPresentationController?.sourceView = share
+                  present(sheet, animated: true)
+              }
+              private static let shader = """
+              #include <metal_stdlib>
+              using namespace metal;
+              struct Out { float4 position [[position]]; float3 color; };
+              vertex Out vs(uint id [[vertex_id]], constant float &a [[buffer(0)]]) {
+                  const float3 p[8] = {float3(-1,-1,-1),float3(1,-1,-1),float3(1,1,-1),float3(-1,1,-1),float3(-1,-1,1),float3(1,-1,1),float3(1,1,1),float3(-1,1,1)};
+                  const uint idx[36] = {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2};
+                  const float3 colors[6] = {float3(.08,.7,.95),float3(.95,.35,.12),float3(.15,.9,.5),float3(.85,.85,.2),float3(.6,.3,.9),float3(.12,.55,.85)};
+                  float3 v = p[idx[id]]; float c=cos(a), s=sin(a);
+                  v=float3(c*v.x+s*v.z,v.y,-s*v.x+c*v.z);
+                  float b=a*0.65f+0.35f; c=cos(b); s=sin(b);
+                  v=float3(v.x,c*v.y-s*v.z,s*v.y+c*v.z); v.z+=5.0f;
+                  Out o; o.position=float4(v.x*1.35f*(720.0f/1280.0f),v.y*1.35f,1.01f*v.z-0.101f,v.z); o.color=colors[id/6]; return o;
+              }
+              fragment float4 fs(Out in [[stage_in]]) { return float4(in.color,1); }
+              """
+          }
+          SWIFT_SOURCE
+          cat > "$app/Info.plist" <<'INFO_PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key>
+          	<string>ar</string>
+          	<key>CFBundleDisplayName</key>
+          	<string>Metal30</string>
+          	<key>CFBundleExecutable</key>
+          	<string>Metal30</string>
+          	<key>CFBundleIcons</key>
+          	<dict>
+          		<key>CFBundlePrimaryIcon</key>
+          		<dict>
+          			<key>CFBundleIconFiles</key>
+          			<array>
+          				<string>AppIcon60x60</string>
+          			</array>
+          		</dict>
+          	</dict>
+          	<key>CFBundleIdentifier</key>
+          	<string>app.metal30.capturetest</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>Metal30</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>2.1</string>
+          	<key>CFBundleSupportedPlatforms</key>
+          	<array>
+          		<string>iPhoneOS</string>
+          	</array>
+          	<key>CFBundleVersion</key>
+          	<string>3</string>
+          	<key>LSRequiresIPhoneOS</key>
+          	<true/>
+          	<key>LSSupportsOpeningDocumentsInPlace</key>
+          	<true/>
+          	<key>MinimumOSVersion</key>
+          	<string>17.0</string>
+          	<key>UIApplicationSceneManifest</key>
+          	<dict>
+          		<key>UIApplicationSupportsMultipleScenes</key>
+          		<false/>
+          		<key>UISceneConfigurations</key>
+          		<dict>
+          			<key>UIWindowSceneSessionRoleApplication</key>
+          			<array>
+          				<dict>
+          					<key>UISceneConfigurationName</key>
+          					<string>Metal30</string>
+          				</dict>
+          			</array>
+          		</dict>
+          	</dict>
+          	<key>UIDeviceFamily</key>
+          	<array>
+          		<integer>1</integer>
+          	</array>
+          	<key>UIFileSharingEnabled</key>
+          	<true/>
+          	<key>UILaunchScreen</key>
+          	<dict/>
+          	<key>UIRequiredDeviceCapabilities</key>
+          	<array>
+          		<string>arm64</string>
+          		<string>metal</string>
+          	</array>
+          	<key>UIRequiresFullScreen</key>
+          	<true/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array>
+          		<string>UIInterfaceOrientationLandscapeLeft</string>
+          		<string>UIInterfaceOrientationLandscapeRight</string>
+          	</array>
+          </dict>
+          </plist>
+          INFO_PLIST
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -module-name Metal30 -target arm64-apple-ios17.0 -sdk "$sdk" App.swift -framework UIKit -framework Foundation -framework MetalKit -framework Metal -framework CoreGraphics -framework QuartzCore -o "$app/Metal30"
+          chmod 755 "$app/Metal30"
+          /usr/bin/plutil -lint "$app/Info.plist"
+          xcrun lipo -verify_arch arm64 "$app/Metal30"
+          xcrun vtool -show-build "$app/Metal30" | grep -Eiq 'platform[[:space:]]+IOS([[:space:]]|$)'
+      - name: Check the runtime shader if the Metal toolchain is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if xcrun --sdk iphoneos metal -v </dev/null >/dev/null 2>&1 || xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            python3 - <<'PYTHON'
+          import pathlib, textwrap
+          source = pathlib.Path('App.swift').read_text()
+          quotes = chr(34) * 3
+          shader = source.split('private static let shader = '+quotes, 1)[1].split(quotes, 1)[0]
+          pathlib.Path('Metal30.metal').write_text(textwrap.dedent(shader))
+          PYTHON
+            xcrun --sdk iphoneos metal -c Metal30.metal -o Metal30.air
+            test -s Metal30.air
+          else
+            echo '::notice::No offline Metal compiler. The app will compile its shader on the iPhone.'
+          fi
+      - name: Install the app icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/base64 -D > Payload/Metal30.app/AppIcon60x60@2x.png <<'ICON'
+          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
+          YgAAAABJRU5ErkJggg==
+          ICON
+          /usr/bin/base64 -D > Payload/Metal30.app/AppIcon60x60@3x.png <<'ICON'
+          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
+          ICON
+      - name: Validate unsigned iPhone app and create IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=Payload/Metal30.app
+          if /usr/bin/codesign -d "$app/Metal30" >/dev/null 2>&1; then
+            /usr/bin/codesign --remove-signature "$app/Metal30"
+          fi
+          test ! -e "$app/embedded.mobileprovision"
+          dest="Metal30-v2-Unsigned.ipa"
+          /usr/bin/zip -X -q -r "$dest" Payload
+          /usr/bin/unzip -tq "$dest"
+          python3 - "$dest" <<'VERIFY'
+          import plistlib, struct, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              root = "Payload/Metal30.app/"
+              info = plistlib.loads(z.read(root + "Info.plist"))
+              exe = root + info["CFBundleExecutable"]
+              assert struct.unpack_from("<II",z.read(exe)) == (0xfeedfacf,0x0100000c)
+              assert (z.getinfo(exe).external_attr >> 16) & 0o111
+              assert all(p.startswith("Payload/") and not p.lower().endswith((".p12",".pem",".key",".pfx",".mobileprovision")) for p in z.namelist())
+          VERIFY
+          shasum -a 256 "$dest"
+      - name: Store only the unsigned IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: Metal30-v2-Unsigned.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
